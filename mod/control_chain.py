@@ -34,6 +34,7 @@ class ControlChainDeviceListener(object):
         self.hw_removed_cb  = hw_removed_cb
         self.act_added_cb   = act_added_cb
         self.hw_versions    = {}
+        self.hw_slots       = {}  # (base URI, zero-based slot) -> (live ID, optional chain ID)
         self.write_queue    = []
 
         self.start()
@@ -100,12 +101,26 @@ class ControlChainDeviceListener(object):
         self.write_queue = []
         self.set_initialized()
 
-        hw_versions = self.hw_versions.copy()
-        self.hw_versions = {}
-        for dev_id, (dev_uri, label, labelsuffix, version) in hw_versions.items():
-            self.hw_removed_cb(dev_id, dev_uri, label+labelsuffix, version)
+        for dev_id in list(self.hw_versions):
+            self.disconnect_device(dev_id)
 
         IOLoop.instance().call_later(2, self.restart_if_crashed)
+
+    def disconnect_device(self, dev_id):
+        device = self.hw_versions.pop(dev_id, None)
+        if device is None:
+            return
+
+        for slot, (live_id, chain_id) in self.hw_slots.items():
+            if live_id == dev_id:
+                if chain_id:
+                    self.hw_slots[slot] = (None, chain_id)
+                else:
+                    del self.hw_slots[slot]
+                break
+
+        dev_uri, label, labelsuffix, version = device
+        self.hw_removed_cb(dev_id, dev_uri, label+labelsuffix, version)
 
     def set_initialized(self):
         print("Control Chain initialized")
@@ -139,13 +154,7 @@ class ControlChainDeviceListener(object):
                     yield gen.Task(self.send_device_descriptor, dev_id)
 
                 else:
-                    try:
-                        hw_data = self.hw_versions.pop(dev_id)
-                    except KeyError:
-                        print("ERROR: Control Chain device removed, but not on current list!?", dev_id)
-                    else:
-                        dev_uri, label, labelsuffix, version = hw_data
-                        self.hw_removed_cb(dev_id, dev_uri, label+labelsuffix, version)
+                    self.disconnect_device(dev_id)
 
         finally:
             self.process_read_queue()
@@ -231,11 +240,21 @@ class ControlChainDeviceListener(object):
             else:
                 protocol_version = (0,0)
 
-            # assign an unique id starting from 0
-            dev_unique_id = 0
-            for _dev_uri, _1, _2, _3 in self.hw_versions.values():
-                if _dev_uri == dev_uri:
+            if dev_id in self.hw_versions:
+                callback()
+                return
+
+            # Keep 1.15 actuator URIs, including :0: on the first unit. Counting
+            # live devices would reuse an occupied slot after a middle unplug.
+            chain_id = dev.get('chain_id', 0) if protocol_version >= (0,7) else 0
+            for (uri, dev_unique_id), (live_id, previous) in self.hw_slots.items():
+                if uri == dev_uri and live_id is None and chain_id == previous:
+                    break
+            else:
+                dev_unique_id = 0
+                while (dev_uri, dev_unique_id) in self.hw_slots:
                     dev_unique_id += 1
+            self.hw_slots[(dev_uri, dev_unique_id)] = (dev_id, chain_id)
 
             if dev_unique_id != 0:
                 dev_label_suffix = " " + str(dev_unique_id+1)
